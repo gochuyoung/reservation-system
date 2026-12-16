@@ -1,0 +1,5 @@
+ingress:
+  host: api-staging.yogitribe.life
+config:
+  corsOrigins:
+    - https://www.yogitribe.life  # TODO: replace with the staging Wix site URL and the Preview origin found in M0

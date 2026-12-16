@@ -1,0 +1,5 @@
+ingress:
+  host: api.yogitribe.life
+config:
+  corsOrigins:
+    - https://www.yogitribe.life

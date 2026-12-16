@@ -1,0 +1,5 @@
+apiVersion: v2
+name: reservations
+description: Yogitribe reservations API
+type: application
+version: 0.1.0

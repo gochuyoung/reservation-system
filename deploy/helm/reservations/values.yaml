@@ -1,0 +1,26 @@
+image:
+  repository: ghcr.io/gochuyoung/reservation-system
+  tag: ""  # CI sets the git sha: --set image.tag=<sha>
+  pullPolicy: IfNotPresent
+
+ingress:
+  host: api.yogitribe.life
+  tls:
+    enabled: true
+    clusterIssuer: letsencrypt-prod  # created once on the VM, next to cert-manager
+  rateLimit:  # per client IP, per second
+    average: 10
+    burst: 20
+
+config:
+  corsOrigins:
+    - https://www.yogitribe.life
+
+# CI fills these from GitHub Environment secrets: --set-string secrets.databaseUrl=...
+# Never put real values in a values file.
+secrets:
+  databaseUrl: ""
+
+resources:
+  requests: { cpu: 100m, memory: 192Mi }
+  limits: { cpu: 500m, memory: 384Mi }
