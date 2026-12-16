@@ -1,0 +1,27 @@
+services:
+  db:
+    image: postgres:18
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app
+      POSTGRES_DB: reservations
+    ports: ["5432:5432"]
+    volumes: ["pgdata:/var/lib/postgresql"]  # Postgres 18 images keep data under this path
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "app"]
+      interval: 2s
+
+  mailpit:
+    image: axllent/mailpit
+    ports: ["8025:8025", "1025:1025"]  # web UI on http://localhost:8025
+
+  api:
+    build: .
+    ports: ["8000:8000"]
+    environment:
+      DATABASE_URL: postgresql+psycopg://app:app@db:5432/reservations
+    depends_on:
+      db: { condition: service_healthy }
+
+volumes:
+  pgdata:
