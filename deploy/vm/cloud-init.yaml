@@ -1,0 +1,149 @@
+#cloud-config
+# Yogitribe VM: k3s + cert-manager + deploy access for staging and prod.
+# Before use: create a DNS A record k3s.yogitribe.life -> this VM's public IP (CI deploys through it).
+
+write_files:
+  # Traefik keeps the real client IP (needed for per-IP rate limits).
+  - path: /var/lib/rancher/k3s/server/manifests/traefik-config.yaml
+    content: |
+      apiVersion: helm.cattle.io/v1
+      kind: HelmChartConfig
+      metadata:
+        name: traefik
+        namespace: kube-system
+      spec:
+        valuesContent: |-
+          service:
+            spec:
+              externalTrafficPolicy: Local
+
+  # cert-manager, installed by k3s's built-in Helm controller.
+  - path: /var/lib/rancher/k3s/server/manifests/cert-manager.yaml
+    content: |
+      apiVersion: helm.cattle.io/v1
+      kind: HelmChart
+      metadata:
+        name: cert-manager
+        namespace: kube-system
+      spec:
+        repo: https://charts.jetstack.io
+        chart: cert-manager
+        targetNamespace: cert-manager
+        createNamespace: true
+        valuesContent: |-
+          crds:
+            enabled: true
+
+  # Namespaces + a deployer account per namespace that can only touch its own namespace.
+  - path: /var/lib/rancher/k3s/server/manifests/deploy-access.yaml
+    content: |
+      apiVersion: v1
+      kind: Namespace
+      metadata: { name: staging }
+      ---
+      apiVersion: v1
+      kind: Namespace
+      metadata: { name: prod }
+      ---
+      apiVersion: v1
+      kind: ServiceAccount
+      metadata: { name: deployer, namespace: staging }
+      ---
+      apiVersion: v1
+      kind: ServiceAccount
+      metadata: { name: deployer, namespace: prod }
+      ---
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: Role
+      metadata: { name: deployer, namespace: staging }
+      rules:
+        - apiGroups: ["", apps, batch, networking.k8s.io, traefik.io]
+          resources: ["*"]
+          verbs: ["*"]
+      ---
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: Role
+      metadata: { name: deployer, namespace: prod }
+      rules:
+        - apiGroups: ["", apps, batch, networking.k8s.io, traefik.io]
+          resources: ["*"]
+          verbs: ["*"]
+      ---
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: RoleBinding
+      metadata: { name: deployer, namespace: staging }
+      roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: deployer }
+      subjects: [{ kind: ServiceAccount, name: deployer, namespace: staging }]
+      ---
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: RoleBinding
+      metadata: { name: deployer, namespace: prod }
+      roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: deployer }
+      subjects: [{ kind: ServiceAccount, name: deployer, namespace: prod }]
+      ---
+      apiVersion: v1
+      kind: Secret
+      metadata:
+        name: deployer-token
+        namespace: staging
+        annotations: { kubernetes.io/service-account.name: deployer }
+      type: kubernetes.io/service-account-token
+      ---
+      apiVersion: v1
+      kind: Secret
+      metadata:
+        name: deployer-token
+        namespace: prod
+        annotations: { kubernetes.io/service-account.name: deployer }
+      type: kubernetes.io/service-account-token
+
+  # Applied once cert-manager is running (its CRDs must exist first).
+  - path: /root/cluster-issuer.yaml
+    content: |
+      apiVersion: cert-manager.io/v1
+      kind: ClusterIssuer
+      metadata:
+        name: letsencrypt-prod
+      spec:
+        acme:
+          server: https://acme-v02.api.letsencrypt.org/directory
+          privateKeySecretRef: { name: letsencrypt-prod }
+          solvers:
+            - http01:
+                ingress: { ingressClassName: traefik }
+
+  # Usage: sudo make-kubeconfig staging > staging.kubeconfig
+  - path: /usr/local/bin/make-kubeconfig
+    permissions: "0755"
+    content: |
+      #!/bin/sh
+      set -eu
+      NS="${1:?usage: make-kubeconfig staging|prod}"
+      SERVER="https://k3s.yogitribe.life:6443"
+      TOKEN=$(k3s kubectl -n "$NS" get secret deployer-token -o jsonpath='{.data.token}' | base64 -d)
+      CA=$(k3s kubectl config view --raw -o jsonpath='{.clusters[0].cluster.certificate-authority-data}')
+      cat <<KUBECONFIG
+      apiVersion: v1
+      kind: Config
+      clusters:
+        - name: k3s
+          cluster: { server: $SERVER, certificate-authority-data: $CA }
+      users:
+        - name: deployer-$NS
+          user: { token: $TOKEN }
+      contexts:
+        - name: $NS
+          context: { cluster: k3s, user: deployer-$NS, namespace: $NS }
+      current-context: $NS
+      KUBECONFIG
+
+runcmd:
+  # Oracle's Ubuntu image rejects all inbound ports except SSH, and blocks forwarding (breaks pod networking).
+  - iptables -I INPUT -p tcp -m multiport --dports 80,443,6443 -j ACCEPT
+  - iptables -I INPUT -s 10.42.0.0/15 -j ACCEPT
+  - iptables -D FORWARD -j REJECT --reject-with icmp-host-prohibited || true
+  - netfilter-persistent save
+  - curl -sfL https://get.k3s.io | INSTALL_K3S_EXEC="server --tls-san k3s.yogitribe.life" sh -
+  - until k3s kubectl get crd clusterissuers.cert-manager.io >/dev/null 2>&1; do sleep 10; done
+  - k3s kubectl -n cert-manager wait --for=condition=Available deployment --all --timeout=600s
+  - until k3s kubectl apply -f /root/cluster-issuer.yaml; do sleep 10; done
